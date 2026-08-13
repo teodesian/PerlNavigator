@@ -43,7 +43,7 @@ You can use $workspaceFolder in includePaths which will be replaced by the full 
 
 ### Perl Critic Customization 
 You should specify a Perl::Critic profile via `perlnavigator.perlcriticProfile`. You can use `$workspaceFolder` as a place holder here. If perlcriticProfile is not set, it uses `$PERLCRITIC`, then the first `.perlcriticrc` in the directory of the file or above it, up to the root of its git checkout (turn this off with `perlnavigator.perlcriticProfileSearch`), then `~/.perlcriticrc`. This is the order in which [Perl::Critic](https://metacpan.org/pod/Perl::Critic#CONFIGURATION) looks, when you run `perlcritic` from the root of the checkout.
-If none of those exist, a default profile will be used. This default profile is not very strict, but is at least consistent unlike the default behavior of Perl::Critic (load *all* installed policy modules).
+If none of those exist, a [default profile](server/src/perl/defaultCriticProfile) will be used. This default profile is not very strict, but is at least consistent unlike the default behavior of Perl::Critic (load *all* installed policy modules).
 Perl::Critic runs from the root of the file's checkout, so a relative path in a profile, such as `config = .preferred_modules.ini`, means the same as when you run `perlcritic` there.
 
 Perl::Critic runs in one long-lived perl process for each profile (`perlnavigator.perlcriticWorker`), so a check does not wait for perl to start and load every policy. Each check runs in a copy of that process made for it, so what a policy remembers from one check never reaches the next.
@@ -104,6 +104,7 @@ Sublime Text requires the following minimum settings under LSP settings (modify 
         "settings": {
             // "perlnavigator.perltidyProfile": "~/.perltidyrc",
             // "perlnavigator.perlcriticProfile": "~/.perlcriticrc",
+    # In which case you probably deserve the default behavior of Perl::Critic.
             // "perlnavigator.perlcriticMessageFormat": "%m - %e",
             // "perlnavigator.perlEnvAdd": false, // default: true
             // "perlnavigator.perlEnv": {
