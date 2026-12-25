@@ -5,12 +5,39 @@ import { promisify } from "util";
 import { TextDocument, Position } from "vscode-languageserver-textdocument";
 import { PerlDocument, PerlElem, NavigatorSettings, PerlSymbolKind, ElemSource } from "./types";
 import * as path from "path";
-import { promises } from "fs";
+import { promises, existsSync } from "fs";
 
 export const async_execFile = promisify(execFile);
 
+// The root of the checkout that a file is in: the nearest directory at or
+// above it that holds a .git, which is a file in a git worktree.  Undefined for
+// a file in no checkout.
+export function getCheckoutRoot(filePath: string): string | undefined {
+    let dir = path.dirname(filePath);
+    while (true) {
+        if (existsSync(path.join(dir, ".git"))) return dir;
+        const parent = path.dirname(dir);
+        if (parent === dir) return;
+        dir = parent;
+    }
+}
+
+// The first file named `name` in the directory of filePath or above it, up to
+// and including `root`, or up to the root of the filesystem when there is no
+// root.
+export function findUpwards(filePath: string, name: string, root: string | undefined): string | undefined {
+    let dir = path.dirname(filePath);
+    while (true) {
+        const candidate = path.join(dir, name);
+        if (existsSync(candidate)) return candidate;
+        const parent = path.dirname(dir);
+        if (dir === root || parent === dir) return;
+        dir = parent;
+    }
+}
+
 // TODO: This behaviour should be temporary. Review and update treatment of multi-root workspaces
-export function getIncPaths(workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings): string[] {
+export function getIncPaths(workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings, filePath?: string): string[] {
     let includePaths: string[] = [];
 
     settings.includePaths.forEach((path) => {
@@ -29,10 +56,18 @@ export function getIncPaths(workspaceFolders: WorkspaceFolder[] | null, settings
     });
 
     if (settings.includeLib) {
+        // With filePath, the lib of the file's own checkout goes ahead of the
+        // workspace folders, so that a file in a checkout that is not a
+        // workspace folder finds its own modules, and not those of another
+        // checkout of the same distribution.
+        const checkoutRoot = filePath ? getCheckoutRoot(filePath) : undefined;
+        if (checkoutRoot) includePaths = includePaths.concat(["-I", path.join(checkoutRoot, "lib")]);
+
         // Add project root / lib for each workspace folder.
         if (workspaceFolders) {
             workspaceFolders.forEach((workspaceFolder) => {
                 const rootPath = Uri.parse(workspaceFolder.uri).fsPath;
+                if (rootPath === checkoutRoot) return; // Already added
                 includePaths = includePaths.concat(["-I", path.join(rootPath, "lib")]);
             });
         }

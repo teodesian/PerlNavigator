@@ -126,6 +126,24 @@
                                         "default": "%m",
                                         "description": "Format for Perl::Critic messages. Use %e to include policy explanations"
                                 },
+                                "perlnavigator.perlcriticProfileSearch": {
+                                        "scope": "resource",
+                                        "type": "boolean",
+                                        "default": true,
+                                        "description": "When no perlcriticProfile is set and PERLCRITIC is not in the environment, use the first .perlcriticrc in the directory of the file or above it, up to the root of its git checkout."
+                                },
+                                "perlnavigator.perlcriticWorker": {
+                                        "scope": "resource",
+                                        "type": "boolean",
+                                        "default": true,
+                                        "description": "Keep one Perl::Critic process running for each profile, instead of starting perl for every check."
+                                },
+                                "perlnavigator.perlcriticTierBudgetMs": {
+                                        "scope": "resource",
+                                        "type": "number",
+                                        "default": 100,
+                                        "description": "Report the cheapest Perl::Critic policies first: the ones estimated, from earlier checks, to fit in this many milliseconds. The rest follow in a second update. 0 reports every policy at once."
+                                },
                                 "perlnavigator.perlCompileEnabled": {
                                         "scope": "resource",
                                         "type": "boolean",

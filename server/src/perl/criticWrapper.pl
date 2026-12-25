@@ -5,57 +5,364 @@ use File::Spec ();
 use File::Basename ();
 use utf8;
 use Unicode::Normalize qw( NFKD );
+use Encode ();
+use IO::Select ();
+use JSON::PP ();
+use POSIX ();
+use Time::HiRes ();
 use open qw(:std :utf8);
 
-my $sSource = do { local $/; <STDIN> };
+my ($file, $profile, $severity, $theme, $exclude, $include, $worker);
 
-if ( !eval{ require PPI; require Perl::Critic; 1} ){
-    print "\nSkipping Perl::Critic as it is not installed\n";
-    # Quit early is fine, but needs to happen after fully reading STDIN due to a pipe issue on MacOS.
-    exit(0);
+# A test loads this file with require, to call its subs without running it.
+exit(main()) if !caller;
+
+sub main {
+    GetOptions ("file=s"     => \$file,
+                "profile=s"  => \$profile,
+                "severity=s" => \$severity,
+                "theme=s"    => \$theme,
+                "exclude=s"  => \$exclude,
+                "include=s"  => \$include,
+                "worker"     => \$worker,
+                );
+
+    return run_worker() if $worker;
+
+    my $sSource = do { local $/; <STDIN> };
+
+    if ( !eval{ require PPI; require Perl::Critic; 1} ){
+        print "\nSkipping Perl::Critic as it is not installed\n";
+        # Quit early is fine, but needs to happen after fully reading STDIN due to a pipe issue on MacOS.
+        return 0;
+    }
+
+    die("Did not pass any source via stdin") if !defined($sSource);
+
+    $profile = resolve_profile($profile);
+
+    # Do not check for readability of the source $file since we never actually read it. Only checking the name for policy violations.
+    print "Perlcritic on $file and using profile $profile \n";
+
+    my $doc = prepare_document($sSource, $file);
+    my $critic = build_critic();
+
+    my @violations = $critic->critique($doc);
+
+    print "Perl Critic violations:\n";
+    foreach my $viol (@violations){
+        print "$viol\n";
+    }
+    return 0;
 }
 
-my ($file, $profile, $severity, $theme, $exclude, $include);
-GetOptions ("file=s"     => \$file,
-            "profile=s"  => \$profile,
-            "severity=s" => \$severity,
-            "theme=s"    => \$theme,
-            "exclude=s"  => \$exclude,
-            "include=s"  => \$include,
-            );
+sub build_critic {
+    my $exclude_ref = $exclude ? [$exclude] : [] ;
+    my $include_ref = $include ? [$include] : [] ;
 
-die("Did not pass any source via stdin") if !defined($sSource);
+    my $critic = Perl::Critic->new( -profile => $profile, -severity => $severity, -theme => $theme, -exclude => $exclude_ref, -include => $include_ref);
+    my $message_format = $ENV{'PERL_NAVIGATOR_CRITIC_MESSAGE_FORMAT'} // '%m';
+    Perl::Critic::Violation::set_format("~|~%s~|~%l~|~%c~|~${message_format}~|~%p~||~");
+    return $critic;
+}
 
-$profile = resolve_profile($profile);
+sub prepare_document {
+    my ($source, $filename) = @_;
 
-# Do not check for readability of the source $file since we never actually read it. Only checking the name for policy violations.
-print "Perlcritic on $file and using profile $profile \n";
-$sSource =~ s/([^\x00-\x7F])/AsciiReplacementChar($1)/ge;
-$sSource = adjustForKeywords($sSource);
+    $source =~ s/([^\x00-\x7F])/AsciiReplacementChar($1)/ge;
+    $source = adjustForKeywords($source);
 
-my $doc = PPI::Document->new( \$sSource);
+    my $ppi = PPI::Document->new( \$source );
+    $ppi->{filename} = $filename;
+    return $ppi;
+}
 
-$doc->{filename} = $file;
+# The worker: one process that loads Perl::Critic and every policy once, for
+# many checks.  It reads requests from STDIN and writes replies to STDOUT.
+#
+# A request is one line of JSON, {"type":"critique","id":N,"file":F,"bytes":B,
+# "budget_ms":M}, followed by B bytes of UTF-8 source.  {"type":"cancel","id":N}
+# stops request N at the next policy.  Each reply is one line of ASCII JSON:
+# {"type":"ready"} or {"type":"fatal"} once at the start, then for each request
+# one or two {"type":"tier"} replies, the last with "final":true, or one
+# {"type":"error"} or {"type":"cancelled"}.
+#
+# Each check runs in a child forked for it, and this process never runs a
+# policy.  A policy may keep what it learned for the life of its process:
+# Perl::Critic::Distribution keeps each distribution that it read, and
+# ProhibitUnusedDefinitions keeps an index of every use in one.  Kept from one
+# check to the next, that would miss an edit to another file.  A child starts
+# from the state of a process that has just loaded the policies, as a new
+# perlcritic would, and its state goes away with it.
+sub run_worker {
+    # The replies get a descriptor of their own.  A policy that prints, or a
+    # program that a policy runs, would otherwise write into the middle of a
+    # reply.  What they print goes to STDERR instead.
+    open( my $replies,  '>&', \*STDOUT ) or die "Cannot dup STDOUT: $!";
+    open( my $requests, '<&', \*STDIN )  or die "Cannot dup STDIN: $!";
+    open( STDOUT, '>&', \*STDERR ) or die "Cannot send STDOUT to STDERR: $!";
+    open( STDIN, '<', File::Spec->devnull() ) or die "Cannot read STDIN from the null device: $!";
+    binmode $replies;
+    binmode $requests;
+    $replies->autoflush(1);
 
-my $exclude_ref = $exclude ? [$exclude] : [] ;
-my $include_ref = $include ? [$include] : [] ;
+    my $json = JSON::PP->new->ascii->canonical;
+    my $send = sub { print {$replies} $json->encode( $_[0] ), "\n"; };
 
-my $critic = Perl::Critic->new( -profile => $profile, -severity => $severity, -theme => $theme, -exclude => $exclude_ref, -include => $include_ref);
-my $message_format = $ENV{'PERL_NAVIGATOR_CRITIC_MESSAGE_FORMAT'} // '%m';
-Perl::Critic::Violation::set_format("~|~%s~|~%l~|~%c~|~${message_format}~|~%p~||~");
+    # Perl on Windows emulates fork with threads, and IO::Select cannot wait
+    # on a pipe there.  The server then starts perl for each check, as before.
+    if ( $^O eq 'MSWin32' ) {
+        $send->( { type => 'fatal', message => 'The Perl::Critic worker needs fork' } );
+        return 0;
+    }
 
-my @violations = $critic->critique($doc);
+    if ( !eval { require PPI; require Perl::Critic; 1 } ) {
+        $send->( { type => 'fatal', message => 'Skipping Perl::Critic as it is not installed' } );
+        return 0;
+    }
 
-print "Perl Critic violations:\n";
-foreach my $viol (@violations){
-    print "$viol\n";
+    my $critic = eval {
+        $profile = resolve_profile($profile);
+        build_critic();
+    };
+    if ( !$critic ) {
+        $send->( { type => 'fatal', message => "$@" } );
+        return 1;
+    }
+    $send->( { type => 'ready', profile => $profile } );
+
+    my $reader = frame_reader($requests);
+
+    # What each policy cost on the last check that ran it, in seconds for each
+    # byte of source, by the class of the policy.
+    my $cost = {};
+
+    while ( my $request = $reader->{next}->(1) ) {
+
+        # A cancel for a request that already finished.
+        next if ( $request->{type} // '' ) ne 'critique';
+
+        my $measured = eval { run_check( $critic, $request, $cost, $send, $reader, $json ) };
+        if ( !$measured ) {
+            $send->( { type => 'error', id => $request->{id}, message => "$@" } );
+            next;
+        }
+        $cost = $measured;
+    }
+    return 0;
+}
+
+# Runs one request in a child, and waits for it while it reads any cancel for
+# it.  Returns what the policies cost, with what the child measured.
+sub run_check {
+    my ( $critic, $request, $cost, $send, $reader, $json ) = @_;
+
+    my $id = $request->{id};
+    pipe( my $from_child, my $to_parent ) or die "Cannot make a pipe: $!";
+    binmode $from_child;
+    binmode $to_parent;
+
+    # Set before the fork, so that a cancel which arrives at once finds the
+    # handler already in the child.
+    my $stop = 0;
+    local $SIG{TERM} = sub { $stop = 1 };
+    my $pid = fork() // die "Cannot fork: $!";
+
+    if ( !$pid ) {
+        close $from_child;
+        my $status = eval { critique_request( $critic, $request, $cost, $send, sub { $stop } ) };
+        if ( !$status ) {
+            $send->( { type => 'error', id => $id, message => "$@" } );
+            $status = 'error';
+        }
+        print {$to_parent} $json->encode( { status => $status, cost => $cost } );
+        close $to_parent;
+
+        # Not exit: the END blocks and destructors of this process belong to
+        # the worker, which goes on.
+        POSIX::_exit(0);
+    }
+    close $to_parent;
+
+    my $result    = '';
+    my $cancelled = 0;
+    my $wait      = IO::Select->new($from_child);
+    $wait->add( $reader->{fh} ) if !$reader->{at_end}->();
+    while (1) {
+        while ( my $frame = $reader->{read}->(0) ) {
+            my $type = $frame->{type} // '';
+            if ( $type eq 'cancel' && ( $frame->{id} // '' ) eq $id ) {
+                kill 'TERM', $pid;
+                $cancelled = 1;
+            }
+            elsif ( $type eq 'critique' ) {
+                push @{ $reader->{queue} }, $frame;
+            }
+        }
+        if ( $reader->{at_end}->() && $wait->exists( $reader->{fh} ) ) {
+            # The server is gone, so nobody wants the answer.
+            $wait->remove( $reader->{fh} );
+            kill 'TERM', $pid;
+        }
+        next if !grep { $_ == $from_child } $wait->can_read();
+        my $read = sysread( $from_child, $result, 1 << 16, length $result );
+        last if !$read;
+    }
+    close $from_child;
+    waitpid( $pid, 0 );
+
+    my $outcome = eval { $json->decode($result) };
+    return $outcome->{cost} if ref $outcome eq 'HASH';
+    if ($cancelled) {
+        $send->( { type => 'cancelled', id => $id } );
+        return $cost;
+    }
+    die "The check stopped with wait status $?\n";
+}
+
+# Reads the frames of the protocol from a handle.  read->(1) waits for a frame
+# and returns undef at the end of input.  read->(0) returns undef at once when
+# no whole frame has arrived yet.  queue holds frames that were read early, and
+# next hands those out before it reads.  at_end says whether the input ended.
+sub frame_reader {
+    my ($fh) = @_;
+
+    my $buffer = '';
+    my $eof    = 0;
+    my $json   = JSON::PP->new;
+    my $select = IO::Select->new($fh);
+
+    my $reader = { fh => $fh, queue => [], at_end => sub { $eof } };
+    $reader->{next} = sub {
+        my ($block) = @_;
+        return shift @{ $reader->{queue} } if @{ $reader->{queue} };
+        return $reader->{read}->($block);
+    };
+    $reader->{read} = sub {
+        my ($block) = @_;
+        while (1) {
+            my $newline = index( $buffer, "\n" );
+            if ( $newline >= 0 ) {
+                my $header = $json->decode( substr( $buffer, 0, $newline ) );
+                my $bytes  = $header->{bytes} // 0;
+                if ( length($buffer) >= $newline + 1 + $bytes ) {
+                    substr( $buffer, 0, $newline + 1, '' );
+                    $header->{source} = substr( $buffer, 0, $bytes, '' );
+                    return $header;
+                }
+            }
+            return if $eof;
+            return if !$block && !$select->can_read(0);
+            my $read = sysread( $fh, $buffer, 1 << 16, length $buffer );
+            die "Cannot read a request: $!" if !defined $read;
+            $eof = 1 if !$read;
+        }
+    };
+    return $reader;
+}
+
+# Runs the policies on the source of a request, and sends the violations of
+# each tier as it finishes.  Records in $cost what each policy took.  Returns
+# "done", or "cancelled" when $cancelled returned true before a policy.
+sub critique_request {
+    my ( $critic, $request, $cost, $send, $cancelled ) = @_;
+
+    my $id     = $request->{id};
+    my $bytes  = length( $request->{source} ) || 1;
+    my $source = Encode::decode( 'UTF-8', $request->{source} );
+
+    my $config = $critic->config();
+    my $doc    = Perl::Critic::Document->new(
+        -source               => prepare_document( $source, $request->{file} ),
+        '-program-extensions' => [ $config->program_extensions_as_regexes() ],
+    );
+    my @policies = $critic->policies();
+
+    # Each tier needs Perl::Critic::_critique, which runs one policy on a
+    # document; Perl::Critic has no public call that does.  Without it, or
+    # with top, which ranks the violations of every policy together, the
+    # check is one tier.
+    if ( !Perl::Critic->can('_critique') || $config->top() || !$request->{budget_ms} ) {
+        my @violations = $critic->critique($doc);
+        $send->( { type => 'tier', id => $id, final => JSON::PP::true(), policies => [ map { short_name($_) } @policies ], output => join( '', map { "$_\n" } @violations ) } );
+        return 'done';
+    }
+
+    # What Perl::Critic::critique does before it runs the policies.
+    $doc->process_annotations() if !$config->force();
+
+    my @tiers = split_tiers( \@policies, $cost, $bytes, $request->{budget_ms} / 1000 );
+    foreach my $n ( 0 .. $#tiers ) {
+        my @violations;
+        foreach my $policy ( @{ $tiers[$n] } ) {
+            if ( $cancelled->() ) {
+                $send->( { type => 'cancelled', id => $id } );
+                return 'cancelled';
+            }
+            my $start = Time::HiRes::time();
+            push @violations, Perl::Critic::_critique( $policy, $doc );
+            $cost->{ ref $policy } = ( Time::HiRes::time() - $start ) / $bytes;
+        }
+        @violations = Perl::Critic::Violation->sort_by_location(@violations);
+        $send->(
+            {
+                type     => 'tier',
+                id       => $id,
+                final    => $n == $#tiers ? JSON::PP::true() : JSON::PP::false(),
+                policies => [ map { short_name($_) } @{ $tiers[$n] } ],
+                output   => join( '', map { "$_\n" } @violations ),
+            }
+        );
+    }
+    return 'done';
+}
+
+# Splits the policies into the ones to report first and the rest.  The first
+# tier is the cheapest policies, by what each cost for each byte on its last
+# check, that together are estimated to fit in the budget for this many bytes.
+# With a policy that has not run yet, there is nothing to estimate from, and
+# every policy is in one tier.  Each tier keeps the order of Perl::Critic.
+sub split_tiers {
+    my ( $policies, $cost, $bytes, $budget ) = @_;
+
+    # ProhibitUselessNoCritic reports a "## no critic" that suppressed nothing,
+    # so it has to run after every other policy has had its chance to be
+    # suppressed.  Perl::Critic runs it last for the same reason.
+    my $useless = 'Perl::Critic::Policy::Miscellanea::ProhibitUselessNoCritic';
+    my @last    = grep { ref $_ eq $useless } @$policies;
+    my @others  = grep { ref $_ ne $useless } @$policies;
+
+    return ( [ @others, @last ] ) if grep { !defined $cost->{ ref $_ } } @others;
+
+    my %first;
+    my $spent = 0;
+    foreach my $policy ( sort { $cost->{ ref $a } <=> $cost->{ ref $b } || ref $a cmp ref $b } @others ) {
+        my $estimate = $cost->{ ref $policy } * $bytes;
+        last if $spent + $estimate > $budget;
+        $spent += $estimate;
+        $first{ ref $policy } = 1;
+    }
+
+    # A second tier of ProhibitUselessNoCritic alone would be an update with
+    # nothing new in it.
+    my @first = grep { $first{ ref $_ } } @others;
+    my @rest  = grep { !$first{ ref $_ } } @others;
+    return ( \@first, [ @rest, @last ] ) if @first && @rest;
+    return ( [ @others, @last ] );
+}
+
+# The name of a policy as %p of a violation gives it.
+sub short_name {
+    my ($policy) = @_;
+    ( my $name = ref $policy ) =~ s/\APerl::Critic::Policy:://;
+    return $name;
 }
 
 sub adjustForKeywords {
     # PPI can't handle Keywords like `async` or `method`. This is a couple of hacks to make it work.
     # Be careful about using \s in any substitutions since it'll match newlines and throw off the line count for reporting issues.
 
-    $sSource = shift;
+    my $sSource = shift;
 
     # Change `async sub` to `sub`, and keep the word sub aligned where the line started. Also supports method and multi
     $sSource =~ s/^(\h*)(?:async\h+)?(?:multi\h+)?(?:method|sub)\h(?=\h*\w)/${1}sub /gm;
@@ -131,3 +438,5 @@ sub find_home_dir {
             ? ($ENV{HOME} || $ENV{USERPROFILE})
             : (<~>)[0];
 }
+
+1;

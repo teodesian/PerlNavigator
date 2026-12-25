@@ -42,8 +42,13 @@ You can use $workspaceFolder in includePaths which will be replaced by the full 
 
 
 ### Perl Critic Customization 
-You should specify a Perl::Critic profile via `perlnavigator.perlcriticProfile`. You can use `$workspaceFolder` as a place holder here. If perlcriticProfile is not set, it will check for `~./perlcriticrc`.
-If that also does not exist, a default profile will be used. This default profile is not very strict.
+You should specify a Perl::Critic profile via `perlnavigator.perlcriticProfile`. You can use `$workspaceFolder` as a place holder here. If perlcriticProfile is not set, it uses `$PERLCRITIC`, then the first `.perlcriticrc` in the directory of the file or above it, up to the root of its git checkout (turn this off with `perlnavigator.perlcriticProfileSearch`), then `~/.perlcriticrc`.
+If none of those exist, a default profile will be used. This default profile is not very strict.
+Perl::Critic runs from the root of the file's checkout, so a relative path in a profile, such as `config = .preferred_modules.ini`, means the same as when you run `perlcritic` there.
+
+Perl::Critic runs in one long-lived perl process for each profile (`perlnavigator.perlcriticWorker`), so a check does not wait for perl to start and load every policy. Each check runs in a copy of that process made for it, so what a policy remembers from one check never reaches the next.
+The policies that were cheapest on earlier checks report first, and the rest follow in a second update. `perlnavigator.perlcriticTierBudgetMs` (default 100) is how long the first group is estimated to take; 0 reports every policy at once.
+A change that replaces the whole document, as an automated editor sends it, is checked at once. Typing is checked after a second without changes. A save is not checked again if its version was already checked, and a check of an older version stops when a newer one starts.
 The default severities are reasonable, (primarily used for coloring the squiggly underlines) but you can change `perlnavigator.severity1` through severity5. Allowable options are error, warning, info, and hint.
 
 ### Perl Tidy Customization

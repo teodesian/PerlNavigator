@@ -15,6 +15,9 @@ export interface NavigatorSettings {
     perlcriticExclude: undefined | string;
     perlcriticInclude: undefined | string;
     perlcriticMessageFormat: string;
+    perlcriticProfileSearch: boolean;
+    perlcriticWorker: boolean;
+    perlcriticTierBudgetMs: number;
     perlimportsLintEnabled: boolean;
     perlimportsTidyEnabled: boolean;
     perlimportsProfile: string;

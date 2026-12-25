@@ -15,6 +15,7 @@ import {
     CompletionList,
     TextDocumentPositionParams,
     TextEdit,
+    TextDocumentContentChangeEvent,
 } from "vscode-languageserver/node";
 import { basename } from "path";
 import { homedir } from "os";
@@ -22,7 +23,7 @@ import { TextDocument } from "vscode-languageserver-textdocument";
 import { PublishDiagnosticsParams } from "vscode-languageserver-protocol";
 
 import Uri from "vscode-uri";
-import { perlcompile, perlcritic, perlimports } from "./diagnostics";
+import { perlcompile, perlcritic, perlimports, stopCriticWorkers } from "./diagnostics";
 import { cleanupTemporaryAssetPath } from "./assets";
 import { getDefinition, getAvailableMods } from "./navigation";
 import { getSymbols, getWorkspaceSymbols } from "./symbols";
@@ -47,8 +48,18 @@ if (process.argv.length <= 2) {
 // Also include all preview / proposed LSP features.
 const connection = createConnection(ProposedFeatures.all);
 
+// Whether the last change to each document replaced all of its text, which is
+// how a client that edits files whole, rather than as a person types, sends it.
+const wholeDocumentChange: Map<string, boolean> = new Map();
+
 // Create a simple text document manager.
-const documents: TextDocuments<TextDocument> = new TextDocuments(TextDocument);
+const documents: TextDocuments<TextDocument> = new TextDocuments({
+    create: TextDocument.create,
+    update: (document: TextDocument, changes: TextDocumentContentChangeEvent[], version: number) => {
+        wholeDocumentChange.set(document.uri, changes.length > 0 && changes.every((change) => TextDocumentContentChangeEvent.isFull(change)));
+        return TextDocument.update(document, changes, version);
+    },
+});
 
 let hasConfigurationCapability = false;
 let hasWorkspaceFolderCapability = false;
@@ -122,6 +133,9 @@ const defaultSettings: NavigatorSettings = {
     perlcriticExclude: undefined,
     perlcriticInclude: undefined,
     perlcriticMessageFormat: "%m",
+    perlcriticProfileSearch: true,
+    perlcriticWorker: true,
+    perlcriticTierBudgetMs: 100,
     perlimportsLintEnabled: false,
     perlimportsTidyEnabled: false,
     perltidyEnabled: true,
@@ -159,6 +173,11 @@ const navSymbols = new LRU({
 });
 
 const timers: Map<string, NodeJS.Timeout> = new Map();
+
+// The version of each document that was checked last, and the check that is
+// running for it.
+const checkedVersions: Map<string, number> = new Map();
+const runningChecks: Map<string, AbortController> = new Map();
 
 // Keep track of modules available for import. Building this is a slow operations and varies based on workspace settings, not documents
 const availableMods: Map<string, Map<string, string>> = new Map();
@@ -268,6 +287,13 @@ async function getDocumentSettings(resource: string): Promise<NavigatorSettings>
 
 // Only keep settings for open documents
 documents.onDidClose((e) => {
+    const timer = timers.get(e.document.uri);
+    if (timer) clearTimeout(timer);
+    timers.delete(e.document.uri);
+    runningChecks.get(e.document.uri)?.abort();
+    runningChecks.delete(e.document.uri);
+    checkedVersions.delete(e.document.uri);
+    wholeDocumentChange.delete(e.document.uri);
     documentSettings.delete(e.document.uri);
     documentDiags.delete(e.document.uri);
     documentCompDiags.delete(e.document.uri);
@@ -276,25 +302,52 @@ documents.onDidClose((e) => {
 });
 
 documents.onDidOpen((change) => {
-    validatePerlDocument(change.document);
+    checkDocument(change.document);
     buildModCache(change.document);
 });
 
 documents.onDidSave((change) => {
-    validatePerlDocument(change.document);
+    checkDocument(change.document);
 });
 
 documents.onDidChangeContent((change) => {
+    // A change that replaces the whole document is a finished edit, so check it now.
+    if (wholeDocumentChange.get(change.document.uri)) {
+        checkDocument(change.document);
+        return;
+    }
     // VSCode sends a firehose of change events. Only check after it's been quiet for 1 second.
     const timer = timers.get(change.document.uri);
     if (timer) clearTimeout(timer);
     const newTimer = setTimeout(function () {
-        validatePerlDocument(change.document);
+        checkDocument(change.document);
     }, 1000);
     timers.set(change.document.uri, newTimer);
 });
 
-async function validatePerlDocument(textDocument: TextDocument): Promise<void> {
+// Checks a document once for each version.  A client that edits a file whole
+// sends a change and then a save of the same version, and each check is a perl
+// -c and a perlcritic that would otherwise compete for the CPU.  A check of an
+// older version that is still running is stopped, since nothing it found would
+// be published.  force checks a version again, as after a change of settings.
+function checkDocument(textDocument: TextDocument, force = false): Promise<void> {
+    const uri = textDocument.uri;
+    const timer = timers.get(uri);
+    if (timer) clearTimeout(timer);
+    timers.delete(uri);
+
+    if (!force && checkedVersions.get(uri) === textDocument.version) return Promise.resolve();
+    checkedVersions.set(uri, textDocument.version);
+
+    runningChecks.get(uri)?.abort();
+    const controller = new AbortController();
+    runningChecks.set(uri, controller);
+    return validatePerlDocument(textDocument, controller.signal).finally(() => {
+        if (runningChecks.get(uri) === controller) runningChecks.delete(uri);
+    });
+}
+
+async function validatePerlDocument(textDocument: TextDocument, signal: AbortSignal): Promise<void> {
     const fileName = basename(Uri.parse(textDocument.uri).fsPath);
 
     const settings = await getDocumentSettings(textDocument.uri);
@@ -306,55 +359,68 @@ async function validatePerlDocument(textDocument: TextDocument): Promise<void> {
 
     const workspaceFolders = await getWorkspaceFoldersSafe();
 
-    const pCompile = perlcompile(textDocument, workspaceFolders, settings); // Start compilation
-    const pCritic = perlcritic(textDocument, workspaceFolders, settings); // Start perlcritic
-    const pImports = perlimports(textDocument, workspaceFolders, settings); // Start perlimports
+    const uri = textDocument.uri;
 
-    let perlOut = await pCompile;
-    nLog("Compilation Time: " + (Date.now() - start) / 1000 + " seconds", settings);
-    let oldCriticDiags = documentDiags.get(textDocument.uri);
-    if (!perlOut) {
-        documentCompDiags.delete(textDocument.uri);
+    // Sends the newest diagnostics of each kind.  Until a kind arrives from
+    // this check, the last ones of that kind stand in, so that the file does
+    // not "blink" between the compilation and critic results.
+    const publish = () => {
+        const compDiags = documentCompDiags.get(uri) ?? [];
+        sendDiags({ uri, diagnostics: compDiags.concat(documentDiags.get(uri) ?? []) });
+    };
+
+    // The critic diagnostics so far of this check, and the policies that made them.
+    const freshCritic: Diagnostic[] = [];
+    const policiesRun: Set<string> = new Set();
+    const onCriticTier = (diagnostics: Diagnostic[], policies: string[]) => {
+        if (signal.aborted) return;
+        freshCritic.push(...diagnostics);
+        policies.forEach((policy) => policiesRun.add(policy));
+        // Older diagnostics of a policy that has not run yet still stand in for it.
+        const older = (documentDiags.get(uri) ?? []).filter((diag) => !policiesRun.has(String(diag.code)));
+        documentDiags.set(uri, freshCritic.concat(older));
+        nLog("Perl Critic first tier: " + (Date.now() - start) / 1000 + " seconds", settings);
+        publish();
+    };
+
+    try {
+        const pCompile = perlcompile(textDocument, workspaceFolders, settings, signal); // Start compilation
+        const pCritic = perlcritic(textDocument, workspaceFolders, settings, onCriticTier, signal); // Start perlcritic
+        const pImports = perlimports(textDocument, workspaceFolders, settings); // Start perlimports
+
+        let perlOut = await pCompile;
+        if (signal.aborted) return;
+        nLog("Compilation Time: " + (Date.now() - start) / 1000 + " seconds", settings);
+        if (!perlOut) {
+            documentCompDiags.delete(uri);
+            return;
+        }
+        documentCompDiags.set(uri, perlOut.diags);
+        publish();
+
+        navSymbols.set(uri, perlOut.perlDoc);
+
+        // Perl critic things
+        const diagCritic = await pCritic;
+        const diagImports = await pImports;
+        if (signal.aborted || !diagCritic) return;
+        let newDiags: Diagnostic[] = [];
+
+        if (settings.perlcriticEnabled) {
+            newDiags = newDiags.concat(diagCritic);
+            nLog("Perl Critic Time: " + (Date.now() - start) / 1000 + " seconds", settings);
+        }
+
+        if (settings.perlimportsLintEnabled) {
+            newDiags = newDiags.concat(diagImports);
+            nLog(`perlimports Time: ${(Date.now() - start) / 1000} seconds`, settings);
+        }
+
+        documentDiags.set(uri, newDiags); // May need to clear out old ones if a user changed their settings.
+        publish();
+    } finally {
         endProgress(connection, progressToken);
-        return;
     }
-    documentCompDiags.set(textDocument.uri, perlOut.diags);
-
-    let mixOldAndNew = perlOut.diags;
-    if (oldCriticDiags && settings.perlcriticEnabled) {
-        // Resend old critic diags to avoid overall file "blinking" in between receiving compilation and critic. TODO: async wait if it's not that long.
-        mixOldAndNew = perlOut.diags.concat(oldCriticDiags);
-    }
-    sendDiags({ uri: textDocument.uri, diagnostics: mixOldAndNew });
-
-    navSymbols.set(textDocument.uri, perlOut.perlDoc);
-
-    // Perl critic things
-    const diagCritic = await pCritic;
-    const diagImports = await pImports;
-    let newDiags: Diagnostic[] = [];
-
-    if (settings.perlcriticEnabled) {
-        newDiags = newDiags.concat(diagCritic);
-        nLog("Perl Critic Time: " + (Date.now() - start) / 1000 + " seconds", settings);
-    }
-
-    if (settings.perlimportsLintEnabled) {
-        newDiags = newDiags.concat(diagImports);
-        nLog(`perlimports Time: ${(Date.now() - start) / 1000} seconds`, settings);
-    }
-
-    documentDiags.set(textDocument.uri, newDiags); // May need to clear out old ones if a user changed their settings.
-
-    let compDiags = documentCompDiags.get(textDocument.uri);
-    compDiags = compDiags ?? [];
-
-    if (newDiags) {
-        const allNewDiags = compDiags.concat(newDiags);
-        sendDiags({ uri: textDocument.uri, diagnostics: allNewDiags });
-    }
-    endProgress(connection, progressToken);
-    return;
 }
 
 function sendDiags(params: PublishDiagnosticsParams): void {
@@ -377,9 +443,10 @@ connection.onDidChangeConfiguration(async (change) => {
     if (change?.settings?.perlnavigator) {
         // Despite what it looks like, this fires on all settings changes, not just Navigator
         await rebuildModCache();
+        stopCriticWorkers(); // A worker keeps the settings that it started with
         for (const doc of documents.all()) {
             // sequential changes
-            await validatePerlDocument(doc);
+            await checkDocument(doc, true);
         }
     }
 });
@@ -487,6 +554,7 @@ connection.onSignatureHelp(async (params) => {
 });
 
 connection.onShutdown((handler) => {
+    stopCriticWorkers();
     try {
         cleanupTemporaryAssetPath();
     } catch (error) {}

@@ -3,7 +3,9 @@ import { ParseType, NavigatorSettings, CompilationResults, PerlDocument } from "
 import { WorkspaceFolder } from "vscode-languageserver-protocol";
 import { dirname, join } from "path";
 import Uri from "vscode-uri";
-import { getIncPaths, getPerlimportsProfile, async_execFile, nLog } from "./utils";
+import { getIncPaths, getPerlimportsProfile, async_execFile, nLog, getCheckoutRoot, findUpwards } from "./utils";
+import { CriticTier, CriticWorkerPool } from "./criticWorker";
+import { statSync } from "fs";
 import { buildNav } from "./parseTags";
 import { getPerlAssetsPath } from "./assets";
 import { parseDocument } from "./parser";
@@ -11,7 +13,7 @@ import { defined_on_metacpan } from "./perlcritic";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
 
-export async function perlcompile(textDocument: TextDocument, workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings): Promise<CompilationResults | void> {
+export async function perlcompile(textDocument: TextDocument, workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings, signal?: AbortSignal): Promise<CompilationResults | void> {
 
     const parsingPromise = parseDocument(textDocument, ParseType.selfNavigation);
 
@@ -25,9 +27,12 @@ export async function perlcompile(textDocument: TextDocument, workspaceFolders: 
     const filePath = Uri.parse(textDocument.uri).fsPath;
 
     if (settings.enableWarnings) perlParams = perlParams.concat(["-Mwarnings", "-M-warnings=redefine"]); // Force enable some warnings.
-    perlParams = perlParams.concat(getIncPaths(workspaceFolders, settings));
+    perlParams = perlParams.concat(getIncPaths(workspaceFolders, settings, filePath));
     perlParams = perlParams.concat(await getInquisitor());
-    nLog("Starting perl compilation check with the equivalent of: " + settings.perlPath + " " + perlParams.join(" ") + " " + filePath, settings);
+    // Run from the root of the file's checkout, as its tests run, so that a
+    // relative path such as use lib 't/lib' finds what it would there.
+    const cwd = getCheckoutRoot(filePath);
+    nLog("Starting perl compilation check with the equivalent of: " + settings.perlPath + " " + perlParams.join(" ") + " " + filePath + (cwd ? " in " + cwd : ""), settings);
 
 
     let output: string;
@@ -40,7 +45,9 @@ export async function perlcompile(textDocument: TextDocument, workspaceFolders: 
             timeout: number;
             maxBuffer: number;
             env?: { [key: string]: string | undefined };
-        } = { timeout: 10000, maxBuffer: 20 * 1024 * 1024 };
+            cwd?: string;
+            signal?: AbortSignal;
+        } = { timeout: 10000, maxBuffer: 20 * 1024 * 1024, cwd, signal };
         if (perlEnv) {
             if (perlEnvAdd) {
                 options.env = { ...process.env, ...perlEnv };
@@ -61,6 +68,7 @@ export async function perlcompile(textDocument: TextDocument, workspaceFolders: 
         stdout = out.stdout.toString();
         severity = DiagnosticSeverity.Warning;
     } catch (error: any) {
+        if (signal?.aborted) return; // A newer version of the document is being checked
         // TODO: Check if we overflowed the buffer.
         if ("stderr" in error && "stdout" in error) {
             output = error.stderr.toString();
@@ -175,28 +183,77 @@ function localizeErrors(violation: string, filePath: string, perlDoc: PerlDocume
     return;
 }
 
-export async function perlcritic(textDocument: TextDocument, workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings): Promise<Diagnostic[]> {
+// One long-lived Perl::Critic process for each profile and set of options.
+const criticWorkers = new CriticWorkerPool();
+
+export function stopCriticWorkers(): void {
+    criticWorkers.disposeAll();
+}
+
+// Runs Perl::Critic on the document.  With onTier, the policies that were
+// cheapest on earlier checks may report first: onTier gets their diagnostics
+// and the short names of the policies that ran, before the rest have run.  The
+// result is every diagnostic, or undefined when signal fired first.
+export async function perlcritic(
+    textDocument: TextDocument,
+    workspaceFolders: WorkspaceFolder[] | null,
+    settings: NavigatorSettings,
+    onTier?: (diagnostics: Diagnostic[], policies: string[]) => void,
+    signal?: AbortSignal
+): Promise<Diagnostic[] | undefined> {
     if (!settings.perlcriticEnabled) return [];
+    const filePath = Uri.parse(textDocument.uri).fsPath;
     const critic_path = join(await getPerlAssetsPath(), "criticWrapper.pl");
-    let criticParams: string[] = [...settings.perlParams, critic_path].concat(getCriticProfile(workspaceFolders, settings));
-    criticParams = criticParams.concat(["--file", Uri.parse(textDocument.uri).fsPath]);
+    const checkoutRoot = getCheckoutRoot(filePath);
+    const profile = getCriticProfile(workspaceFolders, settings, filePath, checkoutRoot);
+    let criticOptions: string[] = profile ? ["--profile", profile] : [];
 
     // Add any extra params from settings
-    if (settings.perlcriticSeverity) criticParams = criticParams.concat(["--severity", settings.perlcriticSeverity.toString()]);
-    if (settings.perlcriticTheme) criticParams = criticParams.concat(["--theme", settings.perlcriticTheme]);
-    if (settings.perlcriticExclude) criticParams = criticParams.concat(["--exclude", settings.perlcriticExclude]);
-    if (settings.perlcriticInclude) criticParams = criticParams.concat(["--include", settings.perlcriticInclude]);
+    if (settings.perlcriticSeverity) criticOptions = criticOptions.concat(["--severity", settings.perlcriticSeverity.toString()]);
+    if (settings.perlcriticTheme) criticOptions = criticOptions.concat(["--theme", settings.perlcriticTheme]);
+    if (settings.perlcriticExclude) criticOptions = criticOptions.concat(["--exclude", settings.perlcriticExclude]);
+    if (settings.perlcriticInclude) criticOptions = criticOptions.concat(["--include", settings.perlcriticInclude]);
 
-    nLog("Now starting perlcritic with: " + criticParams.join(" "), settings);
+    // A profile can name other files by a relative path, such as config =
+    // .preferred_modules.ini, which perlcritic reads from the directory that it
+    // runs in.  So run from the root of the checkout, as perlcritic is run by
+    // hand, or else from the directory of the profile.
+    const cwd = checkoutRoot ?? (profile ? dirname(profile) : undefined);
+
+    const env = { ...process.env } as { [key: string]: string | undefined };
+    if (settings.perlcriticMessageFormat) {
+        env.PERL_NAVIGATOR_CRITIC_MESSAGE_FORMAT = settings.perlcriticMessageFormat;
+    }
     const code = textDocument.getText();
-    const diagnostics: Diagnostic[] = [];
+    const timeout = 25000;
+
+    if (settings.perlcriticWorker) {
+        const worker = criticWorkers.get(
+            { command: settings.perlPath, args: [...settings.perlParams, critic_path, "--worker", ...criticOptions], cwd, env, timeout, log: (message) => nLog(message, settings) },
+            fileStamp(profile)
+        );
+        const diagnostics: Diagnostic[] = [];
+        const outcome = await worker.critique(
+            filePath,
+            code,
+            onTier ? settings.perlcriticTierBudgetMs : 0,
+            (tier: CriticTier) => {
+                const tierDiagnostics = parseCriticOutput(tier.output, settings);
+                diagnostics.push(...tierDiagnostics);
+                if (!tier.final) onTier?.(tierDiagnostics, tier.policies);
+            },
+            signal
+        );
+        if (outcome === "done" || outcome === "timeout") return diagnostics;
+        if (outcome === "cancelled") return undefined;
+        nLog("Perl::Critic worker could not check " + filePath + "; starting perlcritic for this check alone", settings);
+    }
+
+    const criticParams = [...settings.perlParams, critic_path, ...criticOptions, "--file", filePath];
+    nLog("Now starting perlcritic with: " + criticParams.join(" ") + (cwd ? " in " + cwd : ""), settings);
     let output: string;
     try {
-        const env = { ...process.env } as { [key: string]: string | undefined };
-        if (settings.perlcriticMessageFormat) {
-            env.PERL_NAVIGATOR_CRITIC_MESSAGE_FORMAT = settings.perlcriticMessageFormat;
-        }
-        const criticProcess = async_execFile(settings.perlPath, criticParams, { timeout: 25000, env });
+        const criticProcess = async_execFile(settings.perlPath, criticParams, { timeout, env, cwd, signal });
         criticProcess?.child?.stdin?.on("error", (error: any) => {
             nLog("Perl Critic Error Caught: ", settings);
             nLog(error, settings);
@@ -206,17 +263,33 @@ export async function perlcritic(textDocument: TextDocument, workspaceFolders: W
         const out = await criticProcess;
         output = out.stdout;
     } catch (error: any) {
+        if (signal?.aborted) return undefined;
         nLog("Perlcritic failed with unknown error", settings);
         nLog(error, settings);
-        return diagnostics;
+        return [];
     }
 
     nLog("Critic output: " + output, settings);
+    return parseCriticOutput(output, settings);
+}
+
+function parseCriticOutput(output: string, settings: NavigatorSettings): Diagnostic[] {
+    const diagnostics: Diagnostic[] = [];
     output.split("~||~").forEach((violation) => {
         maybeAddCriticDiag(violation, diagnostics, settings);
     });
-
     return diagnostics;
+}
+
+// What changes when a file does, or "" for no file.
+function fileStamp(file: string | undefined): string {
+    if (!file) return "";
+    try {
+        const stat = statSync(file);
+        return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch (error) {
+        return "";
+    }
 }
 
 export async function perlimports(textDocument: TextDocument, workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings): Promise<Diagnostic[]> {
@@ -254,25 +327,29 @@ export async function perlimports(textDocument: TextDocument, workspaceFolders: 
     return diagnostics;
 }
 
-function getCriticProfile(workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings): string[] {
-    let profileCmd: string[] = [];
+function getCriticProfile(workspaceFolders: WorkspaceFolder[] | null, settings: NavigatorSettings, filePath: string, checkoutRoot: string | undefined): string | undefined {
     if (settings.perlcriticProfile) {
         let profile = settings.perlcriticProfile;
         if (profile.indexOf("$workspaceFolder") != -1) {
             if (workspaceFolders) {
                 // TODO: Fix this too. Only uses the first workspace folder
                 const workspaceUri = Uri.parse(workspaceFolders[0].uri).fsPath;
-                profileCmd.push("--profile");
-                profileCmd.push(profile.replaceAll("$workspaceFolder", workspaceUri));
+                return profile.replaceAll("$workspaceFolder", workspaceUri);
             } else {
                 nLog("You specified $workspaceFolder in your perlcritic path, but didn't include any workspace folders. Ignoring profile.", settings);
             }
         } else {
-            profileCmd.push("--profile");
-            profileCmd.push(profile);
+            return profile;
         }
     }
-    return profileCmd;
+
+    // The .perlcriticrc of the file's own checkout: the first one in its
+    // directory or above, up to the root of the checkout.  PERLCRITIC, which
+    // criticWrapper.pl reads next, still wins over it.
+    if (settings.perlcriticProfileSearch && !process.env.PERLCRITIC) {
+        return findUpwards(filePath, ".perlcriticrc", checkoutRoot);
+    }
+    return;
 }
 
 function maybeAddCriticDiag(violation: string, diagnostics: Diagnostic[], settings: NavigatorSettings): void {

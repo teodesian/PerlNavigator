@@ -20,7 +20,9 @@
 		"vscode-textmate": "^9.0.0",
 		"vscode-oniguruma": "^2.0.1"
 	},
-	"scripts": {},
+	"scripts": {
+		"test": "tsc -p . && node --test out/test/ && prove t/"
+	},
 	"main": "./src/dist/serverMain.js",
 	"bin": {
 		"perlnavigator": "./bin/perlnavigator"
