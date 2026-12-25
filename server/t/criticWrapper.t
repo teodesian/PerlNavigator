@@ -44,6 +44,22 @@ subtest split_tiers => sub {
     is( scalar @tiers, 1, 'When no policy fits, there is one tier' );
 };
 
+subtest share_document => sub {
+    plan skip_all => 'Perl::Critic::Distribution has no use_document' if !eval { require Perl::Critic::Distribution; Perl::Critic::Distribution->can('use_document') };
+    require PPI;
+    local %Perl::Critic::Distribution::DOCUMENT;
+
+    my $dir  = File::Temp->newdir();
+    my $file = File::Spec->catfile( $dir, 'Thing.pm' );
+    my $ppi  = PPI::Document->new( \"package Thing;\n1;\n" );
+    main::share_document( $file, $ppi );
+    my ($held) = values %Perl::Critic::Distribution::DOCUMENT;
+    is( $held && $held->{ppi}, $ppi, 'The document that Perl::Critic checks is the one Perl::Critic::Distribution reads for the file' );
+
+    main::share_document( undef, $ppi );
+    is( scalar keys %Perl::Critic::Distribution::DOCUMENT, 1, 'Source with no file name is not shared' );
+};
+
 subtest frame_reader => sub {
     pipe( my $from, my $to ) or die "pipe: $!";
     binmode $_ for $from, $to;

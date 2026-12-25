@@ -44,8 +44,10 @@ sub main {
     # Do not check for readability of the source $file since we never actually read it. Only checking the name for policy violations.
     print "Perlcritic on $file and using profile $profile \n";
 
-    my $doc = prepare_document($sSource, $file);
+    # The policies, and so Perl::Critic::Distribution, load before the
+    # document is prepared, so that the document can be shared with it.
     my $critic = build_critic();
+    my $doc = prepare_document($sSource, $file);
 
     my @violations = $critic->critique($doc);
 
@@ -74,7 +76,23 @@ sub prepare_document {
 
     my $ppi = PPI::Document->new( \$source );
     $ppi->{filename} = $filename;
+    share_document( $filename, $ppi );
     return $ppi;
+}
+
+# Perl::Critic::Distribution reads every file of a distribution for the
+# policies that need all of it.  Tell it that this file holds the document
+# that Perl::Critic checks, which is the text of the editor, not the file on
+# disk.  Then it does not parse the file again, and does not write its cache
+# for text that may be unsaved.  It is loaded only when a policy uses it, and
+# a version without use_document reads the file from disk.
+sub share_document {
+    my ( $filename, $ppi ) = @_;
+
+    return if !defined $filename || !$ppi || !Perl::Critic::Distribution->can('use_document');
+    return if eval { Perl::Critic::Distribution->use_document( $filename, $ppi ); 1 };
+    print STDERR "Perl::Critic::Distribution reads $filename from disk: $@";
+    return;
 }
 
 # The worker: one process that loads Perl::Critic and every policy once, for
@@ -89,11 +107,12 @@ sub prepare_document {
 #
 # Each check runs in a child forked for it, and this process never runs a
 # policy.  A policy may keep what it learned for the life of its process:
-# Perl::Critic::Distribution keeps each distribution that it read, and
-# ProhibitUnusedDefinitions keeps an index of every use in one.  Kept from one
+# ProhibitUnusedDefinitions and ProhibitMisplacedMethods keep an index of every
+# sub of a distribution, by its root, and never build it again.  Kept from one
 # check to the next, that would miss an edit to another file.  A child starts
 # from the state of a process that has just loaded the policies, as a new
-# perlcritic would, and its state goes away with it.
+# perlcritic would, and its state goes away with it.  The document that a
+# child gives to Perl::Critic::Distribution goes away with it too.
 sub run_worker {
     # The replies get a descriptor of their own.  A policy that prints, or a
     # program that a policy runs, would otherwise write into the middle of a
