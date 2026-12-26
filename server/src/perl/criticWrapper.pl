@@ -454,8 +454,10 @@ sub AsciiReplacementChar {
 sub resolve_profile {
     my $profile = shift;
 
+    # As perlcritic --profile does, Perl::Critic::UserProfile dies on one it cannot read.
+    return $profile if defined $profile && length $profile;
+
     my @possible_rc = (
-        $profile,
         $ENV{'PERLCRITIC'},
         File::Spec->catfile( Cwd::getcwd(), '.perlcriticrc' ),
         File::Spec->catfile( find_home_dir(), '.perlcriticrc' ),
