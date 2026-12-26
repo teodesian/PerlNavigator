@@ -111,6 +111,15 @@ subtest worker => sub {
     print {$in} $json->encode( { type => 'cancel', id => 3 } ), "\n";
     is_deeply( $reply->(), { type => 'cancelled', id => 3 }, 'A cancel stops a check that is running' );
 
+    # The server sends the next request when the last tier of a check arrives,
+    # and the worker can still be waiting for the child of that check then.
+    $send->( 5, "my \$x = 'SLOW';\n", budget_ms => 100 );
+    $send->( 6, "my \$x = 1;\n",      budget_ms => 100 );
+    print {$in} $json->encode( { type => 'cancel', id => 6 } ), "\n";
+    is_deeply( $reply->(), { type => 'cancelled', id => 6 }, 'A cancel of a request that waits behind a running check is answered at once' );
+    print {$in} $json->encode( { type => 'cancel', id => 5 } ), "\n";
+    is_deeply( $reply->(), { type => 'cancelled', id => 5 }, 'and the running check can still be cancelled after it' );
+
     $send->( 4, "my \$x = 1;\n", budget_ms => 0 );
     my $tier = $reply->();
     ok( $tier->{final} && $tier->{id} == 4, 'The worker goes on after a cancel' );

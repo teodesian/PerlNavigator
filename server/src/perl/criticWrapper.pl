@@ -214,6 +214,13 @@ sub run_check {
                 kill 'TERM', $pid;
                 $cancelled = 1;
             }
+            elsif ( $type eq 'cancel' ) {
+                # The server sends the next request once the last tier of this
+                # one arrives, which is before this child exits.
+                my $queued = @{ $reader->{queue} };
+                @{ $reader->{queue} } = grep { ( $_->{id} // '' ) ne ( $frame->{id} // '' ) } @{ $reader->{queue} };
+                $send->( { type => 'cancelled', id => $frame->{id} } ) if @{ $reader->{queue} } < $queued;
+            }
             elsif ( $type eq 'critique' ) {
                 push @{ $reader->{queue} }, $frame;
             }
@@ -282,7 +289,8 @@ sub frame_reader {
 
 # Runs the policies on the source of a request, and sends the violations of
 # each tier as it finishes.  Records in $cost what each policy took.  Returns
-# "done", or "cancelled" when $cancelled returned true before a policy.
+# "done", or "cancelled" when $cancelled returned true before a policy or
+# before a tier is sent.
 sub critique_request {
     my ( $critic, $request, $cost, $send, $cancelled ) = @_;
 
@@ -321,6 +329,11 @@ sub critique_request {
             my $start = Time::HiRes::time();
             push @violations, Perl::Critic::_critique( $policy, $doc );
             $cost->{ ref $policy } = ( Time::HiRes::time() - $start ) / $bytes;
+        }
+        # A cancel that arrives during the last policy of a tier.
+        if ( $cancelled->() ) {
+            $send->( { type => 'cancelled', id => $id } );
+            return 'cancelled';
         }
         @violations = Perl::Critic::Violation->sort_by_location(@violations);
         $send->(
