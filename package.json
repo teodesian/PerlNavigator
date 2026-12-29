@@ -126,6 +126,12 @@
                                         "default": "%m",
                                         "description": "Format for Perl::Critic messages. Use %e to include policy explanations"
                                 },
+                                "perlnavigator.perlcriticFast": {
+                                        "scope": "resource",
+                                        "type": "boolean",
+                                        "default": true,
+                                        "description": "Run Perl::Critic through App::fperlcritic 0.005 or later when it is installed. It gives the same violations sooner, because it runs the policies in parallel on every CPU."
+                                },
                                 "perlnavigator.perlCompileEnabled": {
                                         "scope": "resource",
                                         "type": "boolean",

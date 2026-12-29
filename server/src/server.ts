@@ -135,6 +135,7 @@ const defaultSettings: NavigatorSettings = {
     perlcriticExclude: undefined,
     perlcriticInclude: undefined,
     perlcriticMessageFormat: "%m",
+    perlcriticFast: true,
     perlimportsLintEnabled: false,
     perlimportsTidyEnabled: false,
     perltidyEnabled: true,

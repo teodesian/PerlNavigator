@@ -16,21 +16,26 @@ if ( !eval{ require PPI; require Perl::Critic; 1} ){
     exit(0);
 }
 
-my ($file, $profile, $severity, $theme, $exclude, $include);
+my ($file, $profile, $severity, $theme, $exclude, $include, $fast);
 GetOptions ("file=s"     => \$file,
             "profile=s"  => \$profile,
             "severity=s" => \$severity,
             "theme=s"    => \$theme,
             "exclude=s"  => \$exclude,
             "include=s"  => \$include,
+            "fast"       => \$fast,
             );
 
 die("Did not pass any source via stdin") if !defined($sSource);
 
+# App::fperlcritic is optional. It gives the violations that plain Perl::Critic gives, sooner.
+# 0.005 is the first version that keeps the signals of its workers inside a process group of their own.
+$fast &&= eval { require App::fperlcritic; App::fperlcritic->VERSION('0.005'); require App::fperlcritic::Worker; App::fperlcritic->install; 1 };
+
 $profile = resolve_profile($profile);
 
 # Do not check for readability of the source $file since we never actually read it. Only checking the name for policy violations.
-print "Perlcritic on $file and using profile $profile \n";
+print "Perlcritic on $file and using profile $profile" . ($fast ? " with App::fperlcritic" : "") . " \n";
 $sSource =~ s/([^\x00-\x7F])/AsciiReplacementChar($1)/ge;
 $sSource = adjustForKeywords($sSource);
 
@@ -45,7 +50,12 @@ my $critic = Perl::Critic->new( -profile => $profile, -severity => $severity, -t
 my $message_format = $ENV{'PERL_NAVIGATOR_CRITIC_MESSAGE_FORMAT'} // '%m';
 Perl::Critic::Violation::set_format("~|~%s~|~%l~|~%c~|~${message_format}~|~%p~||~");
 
-my @violations = $critic->critique($doc);
+# The Worker runs the policies in parallel. If it fails, plain Perl::Critic checks the document again from the start.
+my @violations;
+if ( !$fast || !eval { @violations = App::fperlcritic::Worker->new( critic => $critic )->critique($doc); 1 } ) {
+    print "App::fperlcritic failed, so plain Perl::Critic checks the file: $@\n" if $fast;
+    @violations = $critic->critique($doc);
+}
 
 print "Perl Critic violations:\n";
 foreach my $viol (@violations){

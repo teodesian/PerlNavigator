@@ -18,6 +18,7 @@ export interface NavigatorSettings {
     perlcriticExclude: undefined | string;
     perlcriticInclude: undefined | string;
     perlcriticMessageFormat: string;
+    perlcriticFast: boolean;
     perlimportsLintEnabled: boolean;
     perlimportsTidyEnabled: boolean;
     perlimportsProfile: string;

@@ -65,6 +65,10 @@ This default profile is not very strict, but is at least consistent unlike the d
 The default severities are reasonable, (primarily used for coloring the squiggly underlines) but you can change `perlnavigator.severity1` through severity5.
 Allowable options are error, warning, info, and hint.
 
+If [App::fperlcritic](https://metacpan.org/pod/App::fperlcritic) 0.005 or later is installed for your perl, the navigator uses it to run Perl::Critic.
+It gives the same violations sooner, because it runs the policies in parallel, one worker for each CPU.
+To use plain Perl::Critic, set `perlnavigator.perlcriticFast` to false.
+
 ### Perl Tidy Customization
 It is recommended to set `perlnavigator.perltidyProfile` if you would like customized formatting.
 Otherwise, the default profile discovery logic in [Perl::Tidy](https://metacpan.org/dist/Perl-Tidy/view/bin/perltidy#The-perltidyrc-file) will be used.
@@ -119,6 +123,7 @@ Sublime Text requires the following minimum settings under LSP settings (modify 
             // "perlnavigator.perltidyProfile": "~/.perltidyrc",
             // "perlnavigator.perlcriticProfile": "~/.perlcriticrc",
             // "perlnavigator.perlcriticMessageFormat": "%m - %e",
+            // "perlnavigator.perlcriticFast": true,
             // "perlnavigator.perlEnvAdd": false, // default: true
             // "perlnavigator.perlEnv": {
             //     "KOHA_CONF": "/home/user/git/KohaCommunity/t/data/koha-conf.xml",

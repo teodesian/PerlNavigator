@@ -199,6 +199,7 @@ export async function perlcritic(textDocument: TextDocument, workspaceFolders: W
     if (settings.perlcriticTheme) criticParams = criticParams.concat(["--theme", settings.perlcriticTheme]);
     if (settings.perlcriticExclude) criticParams = criticParams.concat(["--exclude", settings.perlcriticExclude]);
     if (settings.perlcriticInclude) criticParams = criticParams.concat(["--include", settings.perlcriticInclude]);
+    if (settings.perlcriticFast) criticParams = criticParams.concat(["--fast"]);
 
     nLog("Now starting perlcritic with: " + criticParams.join(" "), settings);
     const code = textDocument.getText();
